@@ -143,18 +143,22 @@ def _is_panel_message(msg) -> bool:
     return any(tok in txt for tok in ("Live Control Panel", "Live Status View", "Applied:"))
 
 
-async def _enforce_single_pin(bot, target_chat: int, keep_msg_id: int, force: bool = False):
-    """Guarantees strictly ONE main control panel is pinned in Telegram at all times."""
+async def _enforce_single_pin(bot, target_chat: int, keep_msg_id: int, force: bool = False) -> bool:
+    """Guarantees strictly ONE main control panel is pinned in Telegram at all times.
+    Returns False only when a real Telegram chat confirms keep_msg_id did not stick as pinned
+    (e.g., cleared/deleted by user on their client)."""
     verified = _PIN_VERIFIED.get(target_chat)
     now = time_mod.time()
     needs_sync = force or not verified or verified[0] != keep_msg_id or (now - verified[1]) >= 300.0
     if not needs_sync:
-        return
+        return True
 
+    is_real_chat = False
     pinned = None
     pinned_id = None
     try:
         chat = await _maybe_await(bot.get_chat(target_chat))
+        is_real_chat = isinstance(getattr(chat, "id", None), int)
         raw_pinned = getattr(chat, "pinned_message", None)
         raw_pid = getattr(raw_pinned, "message_id", None)
         if isinstance(raw_pid, int):
@@ -185,7 +189,17 @@ async def _enforce_single_pin(bot, target_chat: int, keep_msg_id: int, force: bo
         except Exception as pin_err:
             print(f"[Pin Chat Message Warning] {pin_err}", flush=True)
 
+        if is_real_chat:
+            try:
+                chat2 = await _maybe_await(bot.get_chat(target_chat))
+                p2 = getattr(chat2, "pinned_message", None)
+                if getattr(p2, "message_id", None) != keep_msg_id:
+                    return False
+            except Exception:
+                pass
+
     _PIN_VERIFIED[target_chat] = (keep_msg_id, now)
+    return True
 
 
 async def ensure_pinned_live_status(context: ContextTypes.DEFAULT_TYPE, chat_id: int = None, force_repin: bool = False, header: str = None) -> int:
@@ -231,31 +245,37 @@ async def ensure_pinned_live_status(context: ContextTypes.DEFAULT_TYPE, chat_id:
                     reply_markup=kb,
                     parse_mode=ParseMode.HTML
                 )
-                await _enforce_single_pin(context.bot, target_chat, saved_msg_id, force=force_repin)
-                return saved_msg_id
+                if await _enforce_single_pin(context.bot, target_chat, saved_msg_id, force=force_repin):
+                    return saved_msg_id
+                # Existing ID could not be pinned (phantom/cleared): delete & fall through to replace
+                await safe_delete_message(context.bot, target_chat, saved_msg_id)
+                _PIN_VERIFIED.pop(target_chat, None)
             except Exception as e:
                 err_str = str(e).lower()
                 if "message is not modified" in err_str:
-                    await _enforce_single_pin(context.bot, target_chat, saved_msg_id, force=force_repin)
-                    return saved_msg_id
-                permanent_gone = any(tok in err_str for tok in (
-                    "message to edit not found",
-                    "message_id_invalid",
-                    "message can't be edited",
-                    "message is too old",
-                    "chat not found",
-                ))
-                if not permanent_gone:
-                    # Transient error (timeout, network, rate limit): never spawn a second panel
-                    print(f"[Ensure Pinned Status Transient Error] {e}", flush=True)
-                    return saved_msg_id
-                # Old panel is dead/uneditable: delete it and clear all pins before creating the replacement
-                await safe_delete_message(context.bot, target_chat, saved_msg_id)
-                try:
-                    await _maybe_await(context.bot.unpin_all_chat_messages(chat_id=target_chat))
-                except Exception:
-                    pass
-                _PIN_VERIFIED.pop(target_chat, None)
+                    if await _enforce_single_pin(context.bot, target_chat, saved_msg_id, force=force_repin):
+                        return saved_msg_id
+                    await safe_delete_message(context.bot, target_chat, saved_msg_id)
+                    _PIN_VERIFIED.pop(target_chat, None)
+                else:
+                    permanent_gone = any(tok in err_str for tok in (
+                        "message to edit not found",
+                        "message_id_invalid",
+                        "message can't be edited",
+                        "message is too old",
+                        "chat not found",
+                    ))
+                    if not permanent_gone:
+                        # Transient error (timeout, network, rate limit): never spawn a second panel
+                        print(f"[Ensure Pinned Status Transient Error] {e}", flush=True)
+                        return saved_msg_id
+                    # Old panel is dead/uneditable: delete it and clear all pins before creating the replacement
+                    await safe_delete_message(context.bot, target_chat, saved_msg_id)
+                    try:
+                        await _maybe_await(context.bot.unpin_all_chat_messages(chat_id=target_chat))
+                    except Exception:
+                        pass
+                    _PIN_VERIFIED.pop(target_chat, None)
 
         # 2. Post exactly ONE fresh pinned control panel and enforce single-pin invariant
         try:
@@ -1849,8 +1869,10 @@ async def clean_all_questions_action(context: ContextTypes.DEFAULT_TYPE, chat_id
     deleted_scan = 0
     pinned_info = load_pinned_status_info()
     pinned_mid = pinned_info.get("message_id")
-    hud_mid = ACTIVE_HUD_STATE.get("message_id")
-    protected_ids = {mid for mid in [pinned_mid, hud_mid] if mid}
+    if ACTIVE_HUD_STATE.get("message_id"):
+        await safe_delete_message(context.bot, chat_id, ACTIVE_HUD_STATE["message_id"])
+        ACTIVE_HUD_STATE["message_id"] = None
+    protected_ids = {pinned_mid} if pinned_mid else set()
 
     # Also clean active decision tab if open
     dec_mid = ACTIVE_DECISION_TAB.get("message_id")
@@ -1862,18 +1884,17 @@ async def clean_all_questions_action(context: ContextTypes.DEFAULT_TYPE, chat_id
                 j.schedule_removal()
 
     if trigger_msg_id:
-        tracked_ids = set(msg_ids) | {mid for mid, _ in app_items}
-        for past_id in range(trigger_msg_id, max(1, trigger_msg_id - 150), -1):
+        for past_id in range(trigger_msg_id, max(1, trigger_msg_id - 500), -1):
             if past_id not in protected_ids:
                 if await safe_delete_message(context.bot, chat_id, past_id):
                     deleted_scan += 1
 
     total_deleted = deleted_questions + deleted_apps + deleted_scan
-    # Re-anchor chat with fresh Control Hub and ensure it is pinned to the top of the chat banner
+    # Re-anchor chat with strictly the 1 active pinned Control Panel
     await ensure_pinned_live_status(
         context,
         chat_id=chat_id,
-        force_repin=False,
+        force_repin=True,
         header=f"📌 <b>Job Deck Live Control Panel (Pinned)</b> <i>(Cleaned {total_deleted} items)</i>"
     )
 
@@ -2275,64 +2296,24 @@ async def send_screen_cam(target_msg, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_live_hud(target_msg, context: ContextTypes.DEFAULT_TYPE):
-    """Initializes or toggles the live updating single-message ticker ON and OFF without duplicates."""
+    """Single-panel rule: never create a second live HUD/panel. Delete any old HUD and refresh the 1 pinned panel."""
     global ACTIVE_HUD_STATE
     chat_id = target_msg.chat_id
 
-    # If HUD is already active -> TOGGLE OFF
+    if context.job_queue:
+        for j in context.job_queue.get_jobs_by_name("hud_ticker_job"):
+            j.schedule_removal()
+
     if ACTIVE_HUD_STATE.get("message_id"):
         old_msg_id = ACTIVE_HUD_STATE["message_id"]
         old_chat_id = ACTIVE_HUD_STATE.get("chat_id") or chat_id
-
-        # Cancel ticker repeating job
-        if context.job_queue:
-            jobs = context.job_queue.get_jobs_by_name("hud_ticker_job")
-            for j in jobs:
-                j.schedule_removal()
-
         ACTIVE_HUD_STATE["message_id"] = None
-        m = get_realtime_metrics()
+        await safe_delete_message(context.bot, old_chat_id, old_msg_id)
 
-        try:
-            await context.bot.edit_message_text(
-                chat_id=old_chat_id,
-                message_id=old_msg_id,
-                text="📡 <b>[Job Deck Dynamic HUD — Turned OFF]</b>\n\n<i>Live dynamic ticker paused. Tap [📡 Live Dynamic HUD] below or text /hud to restart anytime.</i>",
-                reply_markup=CLOSE_KB,
-                parse_mode=ParseMode.HTML
-            )
-        except Exception:
-            pass
-
-        await safe_reply(target_msg, "📡 <b>Dynamic HUD Ticker Turned OFF.</b>", reply_markup=CLOSE_KB)
-        return
-
-    # If HUD is NOT active -> TOGGLE ON
-    m = get_realtime_metrics()
-    now_str = datetime.now().strftime("%I:%M:%S %p")
-    target_str = f"📍 <b>Target:</b> <i>{h(m['current_target'])}</i>\n" if m.get("current_target") else ""
-    hud_text = (
-        f"📡 <b>[Job Deck Dynamic HUD — Live Ticker ACTIVE]</b> <i>({now_str})</i>\n\n"
-        f"⚡ <b>Runner:</b> {'🟢 ' + str(m['worker_count']) + ' Workers Active' if m['is_running'] else '⚪ Idle'}\n"
-        f"{target_str}"
-        f"📊 <b>Today:</b> <b>+{m['today_applied']}</b> applied | Total: <b>{m['total_applied']} / 3000</b>\n"
-        f"🧠 <b>Memory:</b> {m['total_mem_mb']}MB RSS ({m.get('avail_gb', 0):.1f}GB free)\n"
-        f"📋 <b>Priority Queue:</b> {m['unapplied_count']} unapplied roles\n\n"
-        f"<i>⚡ Updating live in-place every 4s • Tap button again to Stop</i>"
-    )
-
-    sent_msg = await target_msg.reply_text(hud_text, parse_mode=ParseMode.HTML)
-    ACTIVE_HUD_STATE["message_id"] = sent_msg.message_id
-    ACTIVE_HUD_STATE["chat_id"] = chat_id
-
-    if context.job_queue:
-        context.job_queue.run_repeating(
-            _update_hud_tick,
-            interval=4.0,
-            first=3.0,
-            name="hud_ticker_job",
-            data={"chat_id": chat_id, "message_id": sent_msg.message_id, "ticks": 0}
-        )
+    await ensure_pinned_live_status(context, chat_id=chat_id, force_repin=False)
+    if target_msg and getattr(target_msg, "from_user", None) and target_msg.from_user.id == AUTHORIZED_USER_ID:
+        asyncio.create_task(_delete_after(context.bot, chat_id, [target_msg.message_id], 2.0))
+    return
 
 
 async def _update_hud_tick(context: ContextTypes.DEFAULT_TYPE):

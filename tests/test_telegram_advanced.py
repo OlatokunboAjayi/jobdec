@@ -302,6 +302,22 @@ def test_single_control_panel_invariant():
         assert load_pinned_status_info().get("message_id") == 555666
         assert not bot_mock.send_message.called
 
+        # 5. Phantom panel (real chat returns pinned_message=None after pin) is deleted and replaced by 1 real panel
+        bot_mock.get_chat = AsyncMock(return_value=MagicMock(id=test_chat, pinned_message=None))
+        res_id5 = await ensure_pinned_live_status(context_mock, chat_id=test_chat, force_repin=True)
+        assert res_id5 == 99999
+        assert load_pinned_status_info().get("message_id") == 99999
+        assert bot_mock.send_message.call_count == 1
+        assert bot_mock.delete_message.call_args.kwargs.get("message_id") == 555666
+
+        # 6. /hud (handle_live_hud) must never send a second panel; it refreshes the 1 pinned panel
+        from telegram_bot_service import handle_live_hud
+        bot_mock.send_message.reset_mock()
+        bot_mock.get_chat = AsyncMock(return_value=MagicMock(id=test_chat, pinned_message=MagicMock(message_id=99999, text="📌 Job Deck Live Control Panel")))
+        target_msg = MagicMock(chat_id=test_chat, message_id=777, from_user=MagicMock(id=0))
+        await handle_live_hud(target_msg, MagicMock(bot=bot_mock, job_queue=None))
+        assert not bot_mock.send_message.called
+
         # Cleanup
         if PINNED_STATUS_FILE.exists():
             PINNED_STATUS_FILE.unlink(missing_ok=True)
