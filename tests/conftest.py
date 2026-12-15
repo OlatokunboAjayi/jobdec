@@ -46,3 +46,7 @@ def _fresh_bot_state():
         pass
     TB.PANEL_HOLD["until"] = 0.0
     TB.RUNNER_SUPERVISOR_STATE["desired"] = "running"
+    if hasattr(TB, "_PIN_VERIFIED"):
+        TB._PIN_VERIFIED.clear()
+    if hasattr(TB, "_PIN_LOCKS"):
+        TB._PIN_LOCKS.clear()

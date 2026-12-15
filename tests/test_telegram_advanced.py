@@ -272,6 +272,36 @@ def test_single_control_panel_invariant():
         assert bot_mock.edit_message_text.called
         assert not bot_mock.send_message.called  # NEVER duplicate!
 
+        # 2. Enforcing single pin: unpin_all_chat_messages runs before pin_chat_message and deletes stray pinned panel
+        stray_panel = MagicMock(message_id=111222, text="📌 Job Deck Live Control Panel (Pinned)")
+        bot_mock.get_chat = AsyncMock(return_value=MagicMock(pinned_message=stray_panel))
+        bot_mock.unpin_all_chat_messages = AsyncMock()
+        bot_mock.delete_message = AsyncMock(return_value=True)
+        res_id2 = await ensure_pinned_live_status(context_mock, chat_id=test_chat, force_repin=True)
+        assert res_id2 == existing_panel_id
+        assert bot_mock.delete_message.called
+        assert bot_mock.delete_message.call_args.kwargs.get("message_id") == 111222
+        assert bot_mock.unpin_all_chat_messages.called
+        assert bot_mock.pin_chat_message.call_args.kwargs.get("message_id") == existing_panel_id
+        assert not bot_mock.send_message.called
+
+        # 3. Transient error on edit must NOT spawn a second panel
+        bot_mock.edit_message_text = AsyncMock(side_effect=RuntimeError("TimedOut"))
+        res_id3 = await ensure_pinned_live_status(context_mock, chat_id=test_chat, force_repin=False)
+        assert res_id3 == existing_panel_id
+        assert not bot_mock.send_message.called
+
+        # 4. Missing local state adopts existing Telegram pinned panel instead of duplicating
+        if PINNED_STATUS_FILE.exists():
+            PINNED_STATUS_FILE.unlink(missing_ok=True)
+        adopted_panel = MagicMock(message_id=555666, text="📌 Job Deck Live Control Panel (Pinned)")
+        bot_mock.get_chat = AsyncMock(return_value=MagicMock(pinned_message=adopted_panel))
+        bot_mock.edit_message_text = AsyncMock()
+        res_id4 = await ensure_pinned_live_status(context_mock, chat_id=test_chat, force_repin=False)
+        assert res_id4 == 555666
+        assert load_pinned_status_info().get("message_id") == 555666
+        assert not bot_mock.send_message.called
+
         # Cleanup
         if PINNED_STATUS_FILE.exists():
             PINNED_STATUS_FILE.unlink(missing_ok=True)

@@ -12,6 +12,7 @@ import csv
 import json
 import glob
 import hashlib
+import inspect
 import threading
 import subprocess
 import asyncio
@@ -114,72 +115,178 @@ def save_pinned_status_info(chat_id: int, message_id: int):
         print(f"[Pinned Status Save Error] {e}", flush=True)
 
 
+_PIN_LOCKS: dict = {}
+_PIN_VERIFIED: dict = {}  # chat_id -> (message_id, timestamp)
+
+
+def _get_pin_lock() -> asyncio.Lock:
+    """Returns an asyncio.Lock bound to the currently running event loop."""
+    loop = asyncio.get_running_loop()
+    lock = _PIN_LOCKS.get(id(loop))
+    if lock is None:
+        lock = asyncio.Lock()
+        _PIN_LOCKS[id(loop)] = lock
+    return lock
+
+
+async def _maybe_await(val):
+    if inspect.isawaitable(val):
+        return await val
+    return val
+
+
+def _is_panel_message(msg) -> bool:
+    """True when a Telegram Message object is a Job Deck Live Control Panel."""
+    txt = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
+    if not isinstance(txt, str):
+        return False
+    return any(tok in txt for tok in ("Live Control Panel", "Live Status View", "Applied:"))
+
+
+async def _enforce_single_pin(bot, target_chat: int, keep_msg_id: int, force: bool = False):
+    """Guarantees strictly ONE main control panel is pinned in Telegram at all times."""
+    verified = _PIN_VERIFIED.get(target_chat)
+    now = time_mod.time()
+    needs_sync = force or not verified or verified[0] != keep_msg_id or (now - verified[1]) >= 300.0
+    if not needs_sync:
+        return
+
+    pinned = None
+    pinned_id = None
+    try:
+        chat = await _maybe_await(bot.get_chat(target_chat))
+        raw_pinned = getattr(chat, "pinned_message", None)
+        raw_pid = getattr(raw_pinned, "message_id", None)
+        if isinstance(raw_pid, int):
+            pinned = raw_pinned
+            pinned_id = raw_pid
+    except Exception:
+        pass
+
+    # If a DIFFERENT control panel is currently pinned, delete that duplicate panel
+    if pinned is not None and pinned_id != keep_msg_id and _is_panel_message(pinned):
+        await safe_delete_message(bot, target_chat, pinned_id)
+
+    # Always unpin everything first when re-anchoring so Telegram never stacks >1 pinned panel
+    if force or not verified or pinned_id != keep_msg_id:
+        try:
+            await _maybe_await(bot.unpin_all_chat_messages(chat_id=target_chat))
+        except Exception:
+            pass
+        try:
+            await _maybe_await(bot.pin_chat_message(
+                chat_id=target_chat,
+                message_id=keep_msg_id,
+                disable_notification=True
+            ))
+        except Exception as pin_err:
+            print(f"[Pin Chat Message Warning] {pin_err}", flush=True)
+
+    _PIN_VERIFIED[target_chat] = (keep_msg_id, now)
+
+
 async def ensure_pinned_live_status(context: ContextTypes.DEFAULT_TYPE, chat_id: int = None, force_repin: bool = False, header: str = None) -> int:
     """Maintains ONE persistent, pinned live status view at the top of the chat banner.
-    Rule: there must NEVER be more than one control panel message in the chat.
-    When a new panel is posted, the old one is always deleted first."""
+    Rule: strictly 1 main control panel pinned at all times, never more than that.
+    """
     target_chat = chat_id or AUTHORIZED_USER_ID
     if not target_chat:
         return 0
 
-    info = load_pinned_status_info()
-    saved_msg_id = info.get("message_id")
-    saved_chat_id = info.get("chat_id")
+    async with _get_pin_lock():
+        info = load_pinned_status_info()
+        saved_msg_id = info.get("message_id")
+        saved_chat_id = info.get("chat_id")
+        if saved_chat_id != target_chat:
+            saved_msg_id = None
 
-    m = get_realtime_metrics()
-    panel_header = header or "📌 <b>Job Deck Live Control Panel (Pinned)</b>"
-    text = format_status_message(header=panel_header, metrics=m)
-    kb = get_smart_keyboard(m)
+        # If local state has no panel ID, adopt an already-pinned Job Deck panel instead of creating a duplicate
+        if not saved_msg_id:
+            try:
+                chat = await _maybe_await(context.bot.get_chat(target_chat))
+                raw_pinned = getattr(chat, "pinned_message", None)
+                raw_pid = getattr(raw_pinned, "message_id", None)
+                if isinstance(raw_pid, int) and _is_panel_message(raw_pinned):
+                    saved_msg_id = raw_pid
+                    saved_chat_id = target_chat
+                    save_pinned_status_info(target_chat, saved_msg_id)
+            except Exception:
+                pass
 
-    # If already pinned, attempt silent in-place edit (even on force_repin, try edit first)
-    if saved_msg_id and saved_chat_id == target_chat:
+        m = get_realtime_metrics()
+        panel_header = header or "📌 <b>Job Deck Live Control Panel (Pinned)</b>"
+        text = format_status_message(header=panel_header, metrics=m)
+        kb = get_smart_keyboard(m)
+
+        # 1. Edit existing panel in-place whenever possible (even on force_repin)
+        if saved_msg_id:
+            try:
+                await context.bot.edit_message_text(
+                    chat_id=target_chat,
+                    message_id=saved_msg_id,
+                    text=text,
+                    reply_markup=kb,
+                    parse_mode=ParseMode.HTML
+                )
+                await _enforce_single_pin(context.bot, target_chat, saved_msg_id, force=force_repin)
+                return saved_msg_id
+            except Exception as e:
+                err_str = str(e).lower()
+                if "message is not modified" in err_str:
+                    await _enforce_single_pin(context.bot, target_chat, saved_msg_id, force=force_repin)
+                    return saved_msg_id
+                permanent_gone = any(tok in err_str for tok in (
+                    "message to edit not found",
+                    "message_id_invalid",
+                    "message can't be edited",
+                    "message is too old",
+                    "chat not found",
+                ))
+                if not permanent_gone:
+                    # Transient error (timeout, network, rate limit): never spawn a second panel
+                    print(f"[Ensure Pinned Status Transient Error] {e}", flush=True)
+                    return saved_msg_id
+                # Old panel is dead/uneditable: delete it and clear all pins before creating the replacement
+                await safe_delete_message(context.bot, target_chat, saved_msg_id)
+                try:
+                    await _maybe_await(context.bot.unpin_all_chat_messages(chat_id=target_chat))
+                except Exception:
+                    pass
+                _PIN_VERIFIED.pop(target_chat, None)
+
+        # 2. Post exactly ONE fresh pinned control panel and enforce single-pin invariant
         try:
-            await context.bot.edit_message_text(
+            try:
+                chat = await _maybe_await(context.bot.get_chat(target_chat))
+                raw_pinned = getattr(chat, "pinned_message", None)
+                raw_pid = getattr(raw_pinned, "message_id", None)
+                if isinstance(raw_pid, int) and _is_panel_message(raw_pinned):
+                    await safe_delete_message(context.bot, target_chat, raw_pid)
+                await _maybe_await(context.bot.unpin_all_chat_messages(chat_id=target_chat))
+            except Exception:
+                pass
+
+            sent_msg = await context.bot.send_message(
                 chat_id=target_chat,
-                message_id=saved_msg_id,
                 text=text,
                 reply_markup=kb,
                 parse_mode=ParseMode.HTML
             )
-            if force_repin:
-                try:
-                    await context.bot.pin_chat_message(
-                        chat_id=target_chat,
-                        message_id=saved_msg_id,
-                        disable_notification=True
-                    )
-                except Exception:
-                    pass
-            return saved_msg_id
+            try:
+                await _maybe_await(context.bot.pin_chat_message(
+                    chat_id=target_chat,
+                    message_id=sent_msg.message_id,
+                    disable_notification=True
+                ))
+            except Exception as pin_err:
+                print(f"[Pin Chat Message Warning] {pin_err}", flush=True)
+
+            save_pinned_status_info(target_chat, sent_msg.message_id)
+            _PIN_VERIFIED[target_chat] = (sent_msg.message_id, time_mod.time())
+            return sent_msg.message_id
         except Exception as e:
-            err_str = str(e).lower()
-            if "message is not modified" in err_str:
-                return saved_msg_id
-            # Message was deleted or unreachable — delete stale reference and fall through
-            await safe_delete_message(context.bot, saved_chat_id, saved_msg_id)
-
-    # Post exactly one fresh pinned control panel (old one is gone by now)
-    try:
-        sent_msg = await context.bot.send_message(
-            chat_id=target_chat,
-            text=text,
-            reply_markup=kb,
-            parse_mode=ParseMode.HTML
-        )
-        try:
-            await context.bot.pin_chat_message(
-                chat_id=target_chat,
-                message_id=sent_msg.message_id,
-                disable_notification=True
-            )
-        except Exception as pin_err:
-            print(f"[Pin Chat Message Warning] {pin_err}", flush=True)
-
-        save_pinned_status_info(target_chat, sent_msg.message_id)
-        return sent_msg.message_id
-    except Exception as e:
-        print(f"[Ensure Pinned Status Error] {e}", flush=True)
-        return 0
+            print(f"[Ensure Pinned Status Error] {e}", flush=True)
+            return 0
 
 
 def get_realtime_metrics():
