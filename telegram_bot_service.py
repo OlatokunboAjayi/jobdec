@@ -167,8 +167,11 @@ async def _enforce_single_pin(bot, target_chat: int, keep_msg_id: int, force: bo
     if pinned is not None and pinned_id != keep_msg_id and _is_panel_message(pinned):
         await safe_delete_message(bot, target_chat, pinned_id)
 
-    # Always unpin everything first when re-anchoring so Telegram never stacks >1 pinned panel
-    if force or not verified or pinned_id != keep_msg_id:
+    # Always unpin everything first when re-anchoring so Telegram never stacks >1 pinned panel.
+    # Avoid repeating pin notifications every 5 min if user locally cleared/unpinned the already-verified panel.
+    already_verified_same = bool(verified and verified[0] == keep_msg_id)
+    needs_pin = force or not already_verified_same or (pinned_id is not None and pinned_id != keep_msg_id)
+    if needs_pin:
         try:
             await _maybe_await(bot.unpin_all_chat_messages(chat_id=target_chat))
         except Exception:
