@@ -83,6 +83,47 @@ DIRECT_ATS_COMPANIES = [
     ("Linear", "ashby", "linear"),
     ("Vercel", "greenhouse", "vercel"),
     ("Glean", "ashby", "glean"),
+    # Cybersecurity, IAM, Cloud & Enterprise Infrastructure Boards
+    ("CrowdStrike", "greenhouse", "crowdstrike"),
+    ("Palo Alto Networks", "greenhouse", "paloaltonetworks"),
+    ("SentinelOne", "greenhouse", "sentinelone"),
+    ("Okta", "greenhouse", "okta"),
+    ("Zscaler", "greenhouse", "zscaler"),
+    ("Wiz", "greenhouse", "wiz"),
+    ("CyberArk", "greenhouse", "cyberark"),
+    ("SailPoint", "greenhouse", "sailpoint"),
+    ("Tenable", "greenhouse", "tenableinc"),
+    ("Snyk", "greenhouse", "snyk"),
+    ("Vanta", "greenhouse", "vanta"),
+    ("Huntress", "greenhouse", "huntress"),
+    ("Tines", "greenhouse", "tines"),
+    ("Netskope", "greenhouse", "netskope"),
+    ("Tanium", "greenhouse", "tanium"),
+    ("Axonius", "greenhouse", "axonius"),
+    ("Abnormal Security", "greenhouse", "abnormalsecurity"),
+    ("Recorded Future", "greenhouse", "recordedfuture"),
+    ("Proofpoint", "greenhouse", "proofpoint"),
+    ("Fortinet", "greenhouse", "fortinet"),
+    ("Qualys", "greenhouse", "qualys"),
+    ("Arctic Wolf", "greenhouse", "arcticwolf"),
+    ("BeyondTrust", "greenhouse", "beyondtrust"),
+    ("Ping Identity", "greenhouse", "pingidentity"),
+    ("Chainguard", "greenhouse", "chainguard"),
+    ("Cribl", "greenhouse", "cribl"),
+    ("Tailscale", "greenhouse", "tailscale"),
+    ("Rubrik", "greenhouse", "rubrik"),
+    ("HashiCorp", "greenhouse", "hashicorp"),
+    ("Confluent", "greenhouse", "confluent"),
+    ("GitLab", "greenhouse", "gitlab"),
+    ("Fastly", "greenhouse", "fastly"),
+    ("Twilio", "greenhouse", "twilio"),
+    ("PagerDuty", "greenhouse", "pagerduty"),
+    ("Fivetran", "greenhouse", "fivetran"),
+    ("Gusto", "greenhouse", "gusto"),
+    ("Klaviyo", "greenhouse", "klaviyo"),
+    ("Roblox", "greenhouse", "roblox"),
+    ("Appian", "greenhouse", "appian"),
+    ("Qualtrics", "greenhouse", "qualtrics"),
 ]
 
 NON_US = re.compile(
@@ -92,9 +133,10 @@ NON_US = re.compile(
 )
 
 INTERN_KEYWORDS = re.compile(
-    r"\b(intern|internship|co-op|coop|fellow|fellowship|early talent|early career|student|university|new grad|"
+    r"\b(intern|internship|co-?op|coop|fellow|fellowship|early talent|early career|student|university|new grad|"
     r"entry|associate|junior|fde|forward deployed|forward-deployed|deployment strategist|solutions engineer|"
-    r"customer engineer|technical solutions|implementation|product|apm|analyst|analytics|automation|ai|agentic|strategy|operations|fintech)\b",
+    r"customer engineer|technical solutions|implementation|product|apm|analyst|analytics|automation|ai|agentic|strategy|operations|fintech|"
+    r"cybersecurity|cyber|security|infosec|iam|soc|siem|it support|helpdesk|sysadmin|cloud|network)\b",
     re.I
 )
 GRAD_ONLY = re.compile(r"\b(phd|postdoc)\b", re.I)
@@ -142,63 +184,77 @@ def fetch_github_sources(max_age_days=30):
     return jobs
 
 
-def fetch_direct_ats():
+def _fetch_one_ats(entry):
+    comp_name, ats_type, slug = entry
     jobs = []
     seen = set()
-    for comp_name, ats_type, slug in DIRECT_ATS_COMPANIES:
-        try:
-            if ats_type == "greenhouse":
-                api_url = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs"
-                req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
-                data = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8"))
-                for j in data.get("jobs", []):
-                    title = j.get("title", "")
-                    if not INTERN_KEYWORDS.search(title) or GRAD_ONLY.search(title) or EXCLUDE_SENIOR.search(title):
-                        continue
-                    loc = j.get("location", {}).get("name", "USA")
-                    if NON_US.search(loc) and "remote" not in loc.lower():
-                        continue
-                    u = j.get("absolute_url", "")
-                    if not u or u.split("?")[0] in seen:
-                        continue
-                    seen.add(u.split("?")[0])
-                    jobs.append({"company": comp_name, "role": title, "location": loc, "url": u, "age_days": 1, "source": "Greenhouse Direct"})
+    try:
+        if ats_type == "greenhouse":
+            api_url = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs"
+            req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+            data = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8"))
+            for j in data.get("jobs", []):
+                title = j.get("title", "")
+                if not INTERN_KEYWORDS.search(title) or GRAD_ONLY.search(title) or EXCLUDE_SENIOR.search(title):
+                    continue
+                loc = j.get("location", {}).get("name", "USA")
+                if NON_US.search(loc) and "remote" not in loc.lower():
+                    continue
+                u = j.get("absolute_url", "")
+                if not u or u.split("?")[0] in seen:
+                    continue
+                seen.add(u.split("?")[0])
+                jobs.append({"company": comp_name, "role": title, "location": loc, "url": u, "age_days": 1, "source": "Greenhouse Direct"})
 
-            elif ats_type == "lever":
-                api_url = f"https://api.lever.co/v0/postings/{slug}?mode=json"
-                req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
-                data = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8"))
-                for j in data:
-                    title = j.get("text", "")
-                    if not INTERN_KEYWORDS.search(title) or GRAD_ONLY.search(title) or EXCLUDE_SENIOR.search(title):
-                        continue
-                    loc = j.get("categories", {}).get("location", "USA")
-                    if NON_US.search(loc) and "remote" not in loc.lower():
-                        continue
-                    u = j.get("hostedUrl", "")
-                    if not u or u.split("?")[0] in seen:
-                        continue
-                    seen.add(u.split("?")[0])
-                    jobs.append({"company": comp_name, "role": title, "location": loc, "url": u, "age_days": 1, "source": "Lever Direct"})
+        elif ats_type == "lever":
+            api_url = f"https://api.lever.co/v0/postings/{slug}?mode=json"
+            req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+            data = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8"))
+            for j in data:
+                title = j.get("text", "")
+                if not INTERN_KEYWORDS.search(title) or GRAD_ONLY.search(title) or EXCLUDE_SENIOR.search(title):
+                    continue
+                loc = j.get("categories", {}).get("location", "USA")
+                if NON_US.search(loc) and "remote" not in loc.lower():
+                    continue
+                u = j.get("hostedUrl", "")
+                if not u or u.split("?")[0] in seen:
+                    continue
+                seen.add(u.split("?")[0])
+                jobs.append({"company": comp_name, "role": title, "location": loc, "url": u, "age_days": 1, "source": "Lever Direct"})
 
-            elif ats_type == "ashby":
-                api_url = f"https://api.ashbyhq.com/posting-api/job-board/{slug}"
-                req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
-                data = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8"))
-                for j in data.get("jobs", []):
-                    title = j.get("title", "")
-                    if not INTERN_KEYWORDS.search(title) or GRAD_ONLY.search(title) or EXCLUDE_SENIOR.search(title):
-                        continue
-                    loc = j.get("location", "USA")
-                    if NON_US.search(loc) and "remote" not in loc.lower():
-                        continue
-                    u = j.get("jobUrl", "")
-                    if not u or u.split("?")[0] in seen:
-                        continue
-                    seen.add(u.split("?")[0])
-                    jobs.append({"company": comp_name, "role": title, "location": loc, "url": u, "age_days": 1, "source": "Ashby Direct"})
-        except Exception:
-            pass
+        elif ats_type == "ashby":
+            api_url = f"https://api.ashbyhq.com/posting-api/job-board/{slug}"
+            req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+            data = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8"))
+            for j in data.get("jobs", []):
+                title = j.get("title", "")
+                if not INTERN_KEYWORDS.search(title) or GRAD_ONLY.search(title) or EXCLUDE_SENIOR.search(title):
+                    continue
+                loc = j.get("location", "USA")
+                if NON_US.search(loc) and "remote" not in loc.lower():
+                    continue
+                u = j.get("jobUrl", "")
+                if not u or u.split("?")[0] in seen:
+                    continue
+                seen.add(u.split("?")[0])
+                jobs.append({"company": comp_name, "role": title, "location": loc, "url": u, "age_days": 1, "source": "Ashby Direct"})
+    except Exception:
+        pass
+    return jobs
+
+
+def fetch_direct_ats():
+    from concurrent.futures import ThreadPoolExecutor
+    jobs = []
+    seen = set()
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        for batch in pool.map(_fetch_one_ats, DIRECT_ATS_COMPANIES):
+            for j in batch:
+                base_u = j["url"].split("?")[0]
+                if base_u not in seen:
+                    seen.add(base_u)
+                    jobs.append(j)
     return jobs
 
 

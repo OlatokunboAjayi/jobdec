@@ -106,8 +106,8 @@
     "finance_tech": 8,
     "early_career": 8,
     "swe": 3,
-    "cybersecurity": 0,
-    "it_support": 0,
+    "cybersecurity": 10,
+    "it_support": 9,
     "other": 0
   },
   "agents": {

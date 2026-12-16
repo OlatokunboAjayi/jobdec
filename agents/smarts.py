@@ -231,12 +231,34 @@ def _closed(row):
         return False
 
 
+_LEDGER_FAIL_CACHE = {"sig": None, "by_key": {}}
+
+
+def _fails_by_key(RE):
+    """Cached index of non-submitted ledger rows by job_key, invalidated on ledger file change."""
+    try:
+        st = RE.LEDGER_FILE.stat()
+        sig = (str(RE.LEDGER_FILE), st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = (str(RE.LEDGER_FILE), 0, 0)
+    if _LEDGER_FAIL_CACHE["sig"] == sig:
+        return _LEDGER_FAIL_CACHE["by_key"]
+    by_key = {}
+    for r in RE.ledger_rows():
+        if r.get("status") != "submitted":
+            k = RE.job_key(r["company"], r["role"], r["url"])
+            by_key.setdefault(k, []).append(r)
+    _LEDGER_FAIL_CACHE["sig"] = sig
+    _LEDGER_FAIL_CACHE["by_key"] = by_key
+    return by_key
+
+
 def should_attempt(company, role, url):
     """Skip closed postings, and jobs that already failed twice unless a new rule now answers what blocked them.
     Every failure counts: resetting counts on each edit of fill.py / profile.json retried one job 47 times (2026-10-29)."""
     import results_engine as RE
     k = RE.job_key(company, role, url)
-    fails = [r for r in RE.ledger_rows() if RE.job_key(r["company"], r["role"], r["url"]) == k and r["status"] != "submitted"]
+    fails = _fails_by_key(RE).get(k, [])
     if any(_closed(r) for r in fails):
         return False, "posting closed"
     if len(fails) < 2:

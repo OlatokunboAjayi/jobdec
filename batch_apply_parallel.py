@@ -313,6 +313,7 @@ def main():
     active_companies = set()
     claimed_indices = set()
     blocked_urls = set()  # skipped for a reason that won't change this run: never re-checked after a queue reset
+    last_harvest_ts = 0.0
     in_flight_urls = set()
 
     active_pids: List[int] = []
@@ -332,7 +333,7 @@ def main():
     atexit.register(kill_all_workers)
 
     def get_next_job(worker_id: int):
-        nonlocal job_cursor, attempts, stop_flag, jobs, applied_urls, applied_pairs
+        nonlocal job_cursor, attempts, stop_flag, jobs, applied_urls, applied_pairs, last_harvest_ts
         w_tag = f"W{worker_id}"
 
         with state_lock:
@@ -386,7 +387,8 @@ def main():
                         and not (j["company"].strip().lower() and j["role"].strip().lower() and (j["company"].strip().lower(), j["role"].strip().lower()) in applied_pairs)
                     )
 
-                    if unapplied_count < 25:
+                    if unapplied_count < 25 and (time.time() - last_harvest_ts >= 300.0):
+                        last_harvest_ts = time.time()
                         try:
                             from telegram_bot_service import replenish_queue_action
                             print(f"[{w_tag}] [Continuous Mode] Queue low ({unapplied_count} unapplied). Auto-harvesting fresh roles...")
@@ -403,8 +405,8 @@ def main():
                             print(f"[{w_tag}] [Continuous Mode] Auto-harvest note: {e}")
 
                     if unapplied_count == 0:
-                        print(f"[{w_tag}] [Continuous Mode] All {len(fresh_jobs)} queue postings already applied. Waiting 20s for new postings...")
-                        time.sleep(20.0)
+                        print(f"[{w_tag}] [Continuous Mode] All {len(fresh_jobs)} queue postings already applied. Waiting 60s for new postings...")
+                        time.sleep(60.0)
 
                     if fresh_jobs:
                         jobs = fresh_jobs

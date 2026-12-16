@@ -1482,7 +1482,7 @@ def replenish_queue_action() -> int:
     import results_engine as RE
 
     kw = re.compile(
-        r"forward[\s\-]*deploy|deployed\s+engineer|\bfde\b|deployment\s+strategist|solutions?\s+engineer|field\s+engineer|sales\s+engineer|customer\s+engineer|ai\s+engineer|agent|automation|product|program\s+manager|project\s+manager|data|analytics|quant|business\s+analyst|strategy|operations|fintech|cloud|systems|analyst",
+        r"forward[\s\-]*deploy|deployed\s+engineer|\bfde\b|deployment\s+strategist|solutions?\s+engineer|field\s+engineer|sales\s+engineer|customer\s+engineer|ai\s+engineer|agent|automation|product|program\s+manager|project\s+manager|data|analytics|quant|business\s+analyst|strategy|operations|fintech|cloud|systems|analyst|cyber|security|infosec|\biam\b|\bsoc\b|\bsiem\b|it support|helpdesk|sysadmin|network",
         re.I
     )
     swe_exclude = re.compile(
@@ -1520,23 +1520,39 @@ def replenish_queue_action() -> int:
             if c and ro:
                 applied_pairs.add((c, ro))
 
+    def _norm_url(raw_u: str) -> str:
+        import urllib.parse as _up
+        u_n = (raw_u or "").strip().rstrip("/")
+        if "greenhouse.io" in u_n.lower():
+            p_u = _up.urlparse(u_n)
+            if p_u.path.startswith("/embed/job_app"):
+                qs = _up.parse_qs(p_u.query)
+                slug = (qs.get("for") or [""])[0]
+                tok = (qs.get("token") or [""])[0]
+                if slug and slug != "embed" and tok.isdigit():
+                    return f"https://job-boards.greenhouse.io/embed/job_app?for={slug}&token={tok}"
+            else:
+                m_std = re.match(r"^/([^/]+)/jobs/(\d+)", p_u.path)
+                if m_std and m_std.group(1) != "embed":
+                    return f"https://job-boards.greenhouse.io/embed/job_app?for={m_std.group(1)}&token={m_std.group(2)}"
+        return u_n
+
     q_path = ROOT / "queue_ranked.txt"
     existing_urls = set()
     if q_path.exists():
-        with open(q_path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    parts = line.split()
-                    if parts and parts[-1].startswith("http"):
-                        existing_urls.add(parts[-1].strip().rstrip("/"))
+        for parsed_q in RE.parse_queue_file(q_path):
+            u_q = (parsed_q.get("url") or "").strip().rstrip("/")
+            if u_q:
+                existing_urls.add(u_q)
+                existing_urls.add(_norm_url(u_q))
 
     collected = []
     seen = set()
 
     def add_candidate(comp, role, url):
-        u_norm = url.strip().rstrip("/")
-        if not u_norm or u_norm in seen or u_norm in existing_urls or u_norm in applied_urls:
+        u_raw = (url or "").strip().rstrip("/")
+        u_norm = _norm_url(u_raw)
+        if not u_norm or u_raw in seen or u_norm in seen or u_raw in existing_urls or u_norm in existing_urls or u_raw in applied_urls or u_norm in applied_urls:
             return
         c_norm = comp.strip().lower()
         r_norm = role.strip().lower()
@@ -1550,13 +1566,8 @@ def replenish_queue_action() -> int:
         score, cat, _ = RE.score_job(comp, role, u_norm)
         if score < 6.5:
             return
-        # Greenhouse canonical embed format
-        m_gh = re.search(r"(?:boards|job-boards)\.greenhouse\.io/(?:embed/job_app\?for=)?([^/&?]+)(?:/jobs/|.*[&?]token=)(\d+)", u_norm)
-        if m_gh:
-            u_norm = f"https://job-boards.greenhouse.io/embed/job_app?for={m_gh.group(1)}&token={m_gh.group(2)}"
-            if u_norm in seen or u_norm in existing_urls or u_norm in applied_urls:
-                return
 
+        seen.add(u_raw)
         seen.add(u_norm)
         collected.append((comp.strip(), role.strip(), u_norm, score))
 
@@ -1565,15 +1576,8 @@ def replenish_queue_action() -> int:
         qp = ROOT / qf
         if not qp.exists():
             continue
-        for line in qp.read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "http" not in line:
-                continue
-            parts = line.split()
-            u = parts[-1]
-            c = parts[0]
-            r = " ".join(parts[1:-1]) if len(parts) > 2 else parts[0]
-            add_candidate(c, r, u)
+        for parsed_q in RE.parse_queue_file(qp):
+            add_candidate(parsed_q["company"], parsed_q["role"], parsed_q["url"])
 
     # 2. Pull fresh postings from ATS feeds and GitHub boards
     try:
